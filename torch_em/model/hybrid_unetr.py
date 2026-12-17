@@ -22,7 +22,8 @@ The decoders:
   https://github.com/saadwazir/MedCAGD) adapted to the hybrid recipe: gated skip fusion, context aggregators,
   refinement blocks with channel recalibration and deep supervision.
 
-`HybridUNETR` combines an encoder with one of the decoders.
+`HybridUNETR` combines an encoder with one of the decoders. Code that holds a decoder without the encoder can build it
+with `get_hybrid_decoder` and run it with `decode_features`, which is the decode step of `HybridUNETR`.
 """
 
 import math
@@ -736,6 +737,86 @@ HYBRID_DECODERS = {"hiera_u": HieraUDecoder, "c3f2": C3F2Decoder, "cagd_3d": CAG
 """The hybrid decoders by name."""
 
 
+def get_hybrid_decoder(decoder: str, decoder_kwargs: Optional[dict] = None, out_channels: int = 1) -> HybridDecoder:
+    """Build a hybrid decoder by name.
+
+    The arguments match `HybridUNETR.decoder_config`, so `get_hybrid_decoder(**model.decoder_config)` rebuilds
+    the decoder of a model.
+
+    Args:
+        decoder: The name of the decoder in `HYBRID_DECODERS`.
+        decoder_kwargs: The keyword arguments for the decoder.
+        out_channels: The number of output channels.
+
+    Returns:
+        The decoder.
+    """
+    if decoder not in HYBRID_DECODERS:
+        raise ValueError(f"Invalid decoder '{decoder}', choose from {list(HYBRID_DECODERS)}.")
+    return HYBRID_DECODERS[decoder](out_channels=out_channels, **(decoder_kwargs or {}))
+
+
+def decode_features(
+    decoder: nn.Module,
+    features: Sequence[torch.Tensor],
+    image: torch.Tensor,
+    n_z: int,
+    input_shape: Tuple[int, int],
+    original_shape: Tuple[int, ...],
+    final_activation: Optional[nn.Module] = None,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, List[torch.Tensor]]]:
+    """Run a hybrid decoder on the encoder features and postprocess its output.
+
+    This is the decode step of `HybridUNETR`: it crops the padding to the stride-32 grid, applies the decoder,
+    crops the output to the input shape, applies the activation and resizes the output to the original shape.
+
+    Args:
+        decoder: The decoder, see `HybridDecoder`.
+        features: The encoder features at stride 4, 8 and 16, each of shape (B * Z, C_l, H_l, W_l).
+        image: The preprocessed (resized and padded) image of shape (B * Z, 3, H, W).
+        n_z: The number of slices Z.
+        input_shape: The shape (Y, X) of the resized slices before padding.
+        original_shape: The spatial shape of the original input, (Z, Y, X) or (Y, X).
+        final_activation: The activation to apply before resizing the output. It receives a 4D tensor for an image
+            and a 5D tensor for a volume.
+
+    Returns:
+        The output, resized to `original_shape`. It has the shape (B, C, Y, X) for an image and
+        (B, C, Z, Y, X) for a volume.
+        During deep-supervision training, return `(prediction, auxiliary_outputs)` at the same spatial size.
+    """
+    if len(original_shape) not in (2, 3):
+        raise ValueError(f"Expected an original shape (Y, X) or (Z, Y, X), got {tuple(original_shape)}.")
+    is_2d = len(original_shape) == 2
+    if is_2d and n_z != 1:
+        raise ValueError(f"Expected a single slice for the original shape {tuple(original_shape)}, got n_z={n_z}.")
+    if not is_2d and original_shape[0] != n_z:
+        raise ValueError(f"The original shape {tuple(original_shape)} does not match n_z={n_z}.")
+    if any(level.shape[0] != image.shape[0] for level in features) or image.shape[0] % n_z != 0:
+        raise ValueError(
+            f"The batch sizes of the features {[level.shape[0] for level in features]} and of the image "
+            f"{image.shape[0]} must be equal and divisible by n_z={n_z}."
+        )
+
+    height, width = input_shape
+    output_size = tuple(original_shape[-2:])
+
+    def _postprocess(x):
+        x = x[..., :height, :width]
+        if final_activation is not None:
+            x = final_activation(x) if is_2d else fold_z(final_activation(unfold_z(x, n_z)))
+        if tuple(x.shape[-2:]) != output_size:
+            x = F.interpolate(x, output_size, mode="bilinear", align_corners=False)
+        return x if is_2d else unfold_z(x, n_z)
+
+    levels, image = _crop_padding(features, image, height, width)
+    outputs = decoder(levels, image, n_z)
+    if isinstance(outputs, tuple):
+        prediction, auxiliary_logits = outputs
+        return _postprocess(prediction), [_postprocess(aux) for aux in auxiliary_logits]
+    return _postprocess(outputs)
+
+
 #
 # MODEL
 #
@@ -804,9 +885,7 @@ class HybridUNETR(UNETRBase):
         **kwargs
     ) -> None:
         if isinstance(decoder, str):
-            if decoder not in HYBRID_DECODERS:
-                raise ValueError(f"Invalid decoder '{decoder}', choose from {list(HYBRID_DECODERS)}.")
-            decoder_module = HYBRID_DECODERS[decoder](out_channels=out_channels, **(decoder_kwargs or {}))
+            decoder_module = get_hybrid_decoder(decoder, decoder_kwargs, out_channels)
         elif isinstance(decoder, nn.Module):
             if decoder_kwargs:
                 raise ValueError("The decoder_kwargs are only supported for a decoder that is given by name.")
@@ -909,7 +988,7 @@ class HybridUNETR(UNETRBase):
     def decode(
         self, features, input_shape: Tuple[int, ...], original_shape: Tuple[int, ...]
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, List[torch.Tensor]]]:
-        """Run the decoder on the encoder features.
+        """Run the decoder on the encoder features, see `decode_features`.
 
         Args:
             features: The dictionary returned by `encode`.
@@ -920,22 +999,7 @@ class HybridUNETR(UNETRBase):
             The output, resized to `original_shape`. It has no z axis if `original_shape` is (Y, X).
             During deep-supervision training, return `(prediction, auxiliary_outputs)` at the same spatial size.
         """
-        is_2d = len(original_shape) == 2
-        n_z = features["n_z"]
-        _, height, width = input_shape
-        output_size = tuple(original_shape[-2:])
-
-        def _postprocess(x):
-            x = x[..., :height, :width]
-            if self.final_activation is not None:
-                x = self.final_activation(x) if is_2d else fold_z(self.final_activation(unfold_z(x, n_z)))
-            if tuple(x.shape[-2:]) != output_size:
-                x = F.interpolate(x, output_size, mode="bilinear", align_corners=False)
-            return x if is_2d else unfold_z(x, n_z)
-
-        levels, image = _crop_padding(features["features"], features["image"], height, width)
-        outputs = self.decoder(levels, image, n_z)
-        if isinstance(outputs, tuple):
-            prediction, auxiliary_logits = outputs
-            return _postprocess(prediction), [_postprocess(aux) for aux in auxiliary_logits]
-        return _postprocess(outputs)
+        return decode_features(
+            self.decoder, features["features"], features["image"], features["n_z"],
+            tuple(input_shape[-2:]), original_shape, self.final_activation,
+        )

@@ -10,7 +10,9 @@ import torch.distributed as dist
 
 from torch_em import default_segmentation_trainer
 from torch_em.trainer.hybrid_unetr_trainer import HybridUNETRDeepSupervisionTrainer
-from torch_em.model.hybrid_unetr import HYBRID_DECODERS, HybridUNETR, ZAttention, ZResidual
+from torch_em.model.hybrid_unetr import (
+    HYBRID_DECODERS, HybridUNETR, ZAttention, ZResidual, decode_features, get_hybrid_decoder
+)
 
 try:
     import sam2
@@ -186,6 +188,38 @@ class TestHybridUNETR(unittest.TestCase):
                 rebuilt.load_state_dict(state, strict=True)
                 with torch.no_grad():
                     self.assertTrue(torch.equal(rebuilt(x), expected))
+
+                decoder_state = {
+                    key[len("decoder."):]: value for key, value in state.items() if key.startswith("decoder.")
+                }
+                get_hybrid_decoder(**config).load_state_dict(decoder_state, strict=True)
+
+    def test_decode_features(self):
+        for decoder in SMALL_DECODERS:
+            model = self._get_model(decoder, final_activation="Sigmoid")
+            self._randomize_z_branches(model)
+            for shape in [(1, 3, 37, 50), (1, 3, 2, 37, 50)]:
+                x = torch.rand(*shape)
+                with self.subTest(decoder=decoder, shape=shape), torch.no_grad():
+                    features, input_shape = model.encode(x)
+                    prediction = decode_features(
+                        model.decoder, features["features"], features["image"], features["n_z"],
+                        input_shape[1:], shape[2:], model.final_activation,
+                    )
+                    self.assertTrue(torch.equal(prediction, model(x)))
+
+        features, input_shape = model.encode(torch.rand(1, 3, 2, 37, 50))
+        levels, image = features["features"], features["image"]
+        invalid_calls = {
+            "2d shape with two slices": dict(n_z=2, original_shape=(37, 50)),
+            "z mismatch": dict(n_z=2, original_shape=(3, 37, 50)),
+            "invalid shape": dict(n_z=2, original_shape=(1, 2, 37, 50)),
+            "batch mismatch": dict(n_z=2, original_shape=(2, 37, 50), image=image[:1]),
+        }
+        for name, kwargs in invalid_calls.items():
+            kwargs = {"features": levels, "image": image, **kwargs}
+            with self.subTest(name), self.assertRaises(ValueError):
+                decode_features(model.decoder, input_shape=input_shape[1:], **kwargs)
 
     def test_decoder_config_snapshot(self):
         decoder_kwargs = {**SMALL_DECODERS["hiera_u"], "widths": list(SMALL_DECODERS["hiera_u"]["widths"])}
