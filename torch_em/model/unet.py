@@ -392,7 +392,7 @@ class Decoder(nn.Module):
         decoder_out = []
         for block, sampler, from_encoder in zip(self.blocks, self.samplers, encoder_inputs):
             x = sampler(x)
-            x = block(self._concat(x, from_encoder))
+            x = block(x if from_encoder is None else self._concat(x, from_encoder))
             decoder_out.append(x)
 
         if self.return_outputs:
