@@ -485,10 +485,12 @@ def default_segmentation_trainer(
     compile_model: Optional[Union[bool, str]] = None,
     rank: Optional[int] = None,
     mixed_precision_dtype: Optional[str] = None,
+    scheduler_class=torch.optim.lr_scheduler.ReduceLROnPlateau,
 ):
     """Get a trainer for a segmentation network.
 
-    It creates a `torch.optim.AdamW` optimizer and learning rate scheduler that reduces the learning rate on plateau.
+    It creates a `torch.optim.AdamW` optimizer and a learning rate scheduler.
+    By default, the scheduler reduces the learning rate on plateau.
     By default, it uses the dice score as loss and metric.
     This can be changed by passing arguments for `loss` and/or `metric`.
     See `torch_em.trainer.DefaultTrainer` for additional details on how to configure and use the trainer.
@@ -526,7 +528,7 @@ def default_segmentation_trainer(
         logger: The logger class. Will be instantiated for logging.
             By default uses `torch_em.training.tensorboard_logger.TensorboardLogger`.
         logger_kwargs: The keyword arguments for the logger class.
-        scheduler_kwargs: The keyword arguments for ReduceLROnPlateau.
+        scheduler_kwargs: The keyword arguments for the scheduler class. The default is for ReduceLROnPlateau.
         optimizer_kwargs: The keyword arguments for the AdamW optimizer.
         trainer_class: The trainer class. Uses `torch_em.trainer.DefaultTrainer` by default,
             but can be set to a custom trainer class to enable custom training procedures.
@@ -536,12 +538,13 @@ def default_segmentation_trainer(
         rank: Rank argument for distributed training. See `torch_em.multi_gpu_training` for details.
         mixed_precision_dtype: The dtype for autocast in mixed precision training, 'float16' or 'bfloat16'.
             The GPU default is 'float16'. Set this explicitly to enable CPU mixed precision.
+        scheduler_class: The learning rate scheduler class. The default is `torch.optim.lr_scheduler.ReduceLROnPlateau`.
 
     Returns:
         The trainer.
     """
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, **optimizer_kwargs)
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, **scheduler_kwargs)
+    scheduler = scheduler_class(optimizer, **scheduler_kwargs)
 
     loss = DiceLoss() if loss is None else loss
     metric = DiceLoss() if metric is None else metric

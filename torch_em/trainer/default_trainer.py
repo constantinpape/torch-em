@@ -735,8 +735,10 @@ class DefaultTrainer:
             # perform all the post-epoch steps:
 
             # apply the learning rate scheduler
-            if self.lr_scheduler is not None:
+            if isinstance(self.lr_scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
                 self.lr_scheduler.step(current_metric)
+            elif self.lr_scheduler is not None:
+                self.lr_scheduler.step()
 
             # how long did we train in total?
             total_train_time = (time.time() - t_start) + self.train_time

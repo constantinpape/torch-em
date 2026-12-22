@@ -1,4 +1,5 @@
 import os
+import inspect
 import warnings
 from collections import OrderedDict
 from typing import Optional, Tuple, Union
@@ -320,16 +321,16 @@ def get_constructor_arguments(obj):
     def _get_args(obj, param_names):
         return {name: getattr(obj, name) for name in param_names}
 
-    # We don't need to find the constructor arguments for optimizers/schedulers because we deserialize the state later.
-    if isinstance(
-        obj, (
-            torch.optim.Optimizer,
-            torch.optim.lr_scheduler._LRScheduler,
-            # ReduceLROnPlateau does not inherit from _LRScheduler
-            torch.optim.lr_scheduler.ReduceLROnPlateau
-        )
-    ):
+    # We don't need to find the constructor arguments for optimizers because we deserialize the state later.
+    if isinstance(obj, torch.optim.Optimizer):
         return {}
+
+    # The scheduler state is also deserialized later, but some schedulers have required arguments, e.g. T_max.
+    # 'last_epoch' is left out: the new optimizer has no 'initial_lr', so the constructor would fail with it.
+    elif isinstance(obj, (torch.optim.lr_scheduler.LRScheduler, torch.optim.lr_scheduler.ReduceLROnPlateau)):
+        state = obj.state_dict()
+        params = inspect.signature(type(obj).__init__).parameters
+        return {name: state[name] for name in params if name in state and name != "last_epoch"}
 
     # recover the arguments for torch dataloader
     elif isinstance(obj, torch.utils.data.DataLoader):
