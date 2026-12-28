@@ -13,7 +13,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Normal, Independent, kl
 
-from torch_em.model import UNet2d
+from torch_em.model import UNet2d, UNet3d
 from torch_em.loss.dice import DiceLoss
 from torch_em.model.unet import get_norm_layer
 
@@ -21,7 +21,7 @@ from torch_em.model.unet import get_norm_layer
 def init_weights(m: nn.Module) -> None:
     """@private
     """
-    if isinstance(m, nn.Conv2d) or isinstance(m, nn.ConvTranspose2d):
+    if isinstance(m, (nn.Conv2d, nn.Conv3d, nn.ConvTranspose2d, nn.ConvTranspose3d)):
         nn.init.kaiming_normal_(m.weight, mode='fan_in', nonlinearity='relu')
         if m.bias is not None:
             nn.init.trunc_normal_(m.bias, std=0.001)
@@ -30,7 +30,7 @@ def init_weights(m: nn.Module) -> None:
 def init_weights_orthogonal_normal(m: nn.Module) -> None:
     """@private
     """
-    if isinstance(m, nn.Conv2d) or isinstance(m, nn.ConvTranspose2d):
+    if isinstance(m, (nn.Conv2d, nn.Conv3d, nn.ConvTranspose2d, nn.ConvTranspose3d)):
         nn.init.orthogonal_(m.weight)
         if m.bias is not None:
             nn.init.trunc_normal_(m.bias, std=0.001)
@@ -50,6 +50,8 @@ class Encoder(nn.Module):
         posterior: If True, expects a concatenated segmentation mask as input.
         num_classes: Number of segmentation channels appended when posterior=True.
         norm: Normalization type applied after each convolution. None disables normalisation.
+        ndim: Number of spatial dimensions, 2 or 3. The 2D encoder uses unpadded convolutions; the 3D encoder pads
+            them, as the original TensorFlow implementation, since thin volumes would otherwise shrink to nothing.
     """
     def __init__(
         self,
@@ -59,6 +61,7 @@ class Encoder(nn.Module):
         posterior: bool = False,
         num_classes: Optional[int] = None,
         norm: Optional[str] = None,
+        ndim: int = 2,
     ) -> None:
         super().__init__()
 
@@ -70,6 +73,9 @@ class Encoder(nn.Module):
             assert num_classes is not None
             self.input_channels += num_classes
 
+        conv = nn.Conv2d if ndim == 2 else nn.Conv3d
+        pool = nn.AvgPool2d if ndim == 2 else nn.AvgPool3d
+        padding = 0 if ndim == 2 else 1
         layers = []
         output_dim = None
 
@@ -79,17 +85,17 @@ class Encoder(nn.Module):
             output_dim = num_filters[i]
 
             if i != 0:
-                layers.append(nn.AvgPool2d(kernel_size=2, stride=2, padding=0, ceil_mode=True))
+                layers.append(pool(kernel_size=2, stride=2, padding=0, ceil_mode=True))
 
-            layers.append(nn.Conv2d(input_dim, output_dim, kernel_size=3))
+            layers.append(conv(input_dim, output_dim, kernel_size=3, padding=padding))
             if norm is not None:
-                layers.append(get_norm_layer(norm, 2, output_dim))
+                layers.append(get_norm_layer(norm, ndim, output_dim))
             layers.append(nn.ReLU(inplace=True))
 
             for _ in range(no_convs_per_block - 1):
-                layers.append(nn.Conv2d(output_dim, output_dim, kernel_size=3))
+                layers.append(conv(output_dim, output_dim, kernel_size=3, padding=padding))
                 if norm is not None:
-                    layers.append(get_norm_layer(norm, 2, output_dim))
+                    layers.append(get_norm_layer(norm, ndim, output_dim))
                 layers.append(nn.ReLU(inplace=True))
 
         self.layers = nn.Sequential(*layers)
@@ -116,6 +122,7 @@ class AxisAlignedConvGaussian(nn.Module):
         use_onehot: If True, converts integer class labels to one-hot before concatenation.
         num_raters: Number of segmentation maps per image for the joint posterior.
         norm: Normalization type passed to the encoder. None disables normalisation.
+        ndim: Number of spatial dimensions, 2 or 3.
     """
     def __init__(
         self,
@@ -128,6 +135,7 @@ class AxisAlignedConvGaussian(nn.Module):
         use_onehot: bool = False,
         num_raters: int = 1,
         norm: Optional[str] = None,
+        ndim: int = 2,
     ) -> None:
         super().__init__()
         self.latent_dim = latent_dim
@@ -141,9 +149,11 @@ class AxisAlignedConvGaussian(nn.Module):
             posterior=posterior,
             num_classes=None if num_classes is None else num_classes * num_raters,
             norm=norm,
+            ndim=ndim,
         )
 
-        self.conv_layer = nn.Conv2d(num_filters[-1], 2 * self.latent_dim, (1, 1), stride=1)
+        conv = nn.Conv2d if ndim == 2 else nn.Conv3d
+        self.conv_layer = conv(num_filters[-1], 2 * self.latent_dim, kernel_size=1, stride=1)
         # Orthogonal init + truncated-normal bias per the original paper's training details.
         nn.init.orthogonal_(self.conv_layer.weight, gain=1)
         nn.init.trunc_normal_(self.conv_layer.bias, std=0.001)
@@ -161,9 +171,9 @@ class AxisAlignedConvGaussian(nn.Module):
 
         encoding = self.encoder(patch)
 
-        # Global average pool to (B, C, 1, 1), then squeeze spatial dims to (B, C).
-        encoding = encoding.mean(dim=(2, 3), keepdim=True)
-        mu_log_sigma = self.conv_layer(encoding).squeeze(3).squeeze(2)
+        # Global average pool over all spatial dims to (B, C, 1, ...), then flatten to (B, C).
+        encoding = encoding.mean(dim=tuple(range(2, encoding.ndim)), keepdim=True)
+        mu_log_sigma = self.conv_layer(encoding).flatten(start_dim=1)
 
         mu = mu_log_sigma[:, :self.latent_dim]
         log_sigma = mu_log_sigma[:, self.latent_dim:]
@@ -185,6 +195,7 @@ class Fcomb(nn.Module):
         latent_dim: Dimensionality of the latent sample z.
         num_output_channels: Number of output segmentation channels.
         no_convs_fcomb: Total number of 1x1 conv layers (including the final projection).
+        ndim: Number of spatial dimensions, 2 or 3.
     """
     def __init__(
         self,
@@ -192,19 +203,21 @@ class Fcomb(nn.Module):
         latent_dim: int,
         num_output_channels: int,
         no_convs_fcomb: int,
+        ndim: int = 2,
     ) -> None:
         super().__init__()
 
+        conv = nn.Conv2d if ndim == 2 else nn.Conv3d
         layers = []
-        layers.append(nn.Conv2d(num_filters[0] + latent_dim, num_filters[0], kernel_size=1))
+        layers.append(conv(num_filters[0] + latent_dim, num_filters[0], kernel_size=1))
         layers.append(nn.ReLU(inplace=True))
 
         for _ in range(no_convs_fcomb - 2):
-            layers.append(nn.Conv2d(num_filters[0], num_filters[0], kernel_size=1))
+            layers.append(conv(num_filters[0], num_filters[0], kernel_size=1))
             layers.append(nn.ReLU(inplace=True))
 
         self.layers = nn.Sequential(*layers)
-        self.last_layer = nn.Conv2d(num_filters[0], num_output_channels, kernel_size=1)
+        self.last_layer = conv(num_filters[0], num_output_channels, kernel_size=1)
 
         self.layers.apply(init_weights_orthogonal_normal)
         self.last_layer.apply(init_weights_orthogonal_normal)
@@ -213,12 +226,12 @@ class Fcomb(nn.Module):
         """Combine UNet feature map with a latent sample to produce a segmentation.
 
         Args:
-            feature_map: UNet decoder output of shape (B, C, H, W).
-            z: Latent sample of shape (B, latent_dim), broadcast to (B, latent_dim, H, W)
+            feature_map: UNet decoder output of shape (B, C, *spatial).
+            z: Latent sample of shape (B, latent_dim), broadcast to (B, latent_dim, *spatial)
                 before concatenation with feature_map.
         """
-        H, W = feature_map.shape[2], feature_map.shape[3]
-        z = z.view(z.shape[0], z.shape[1], 1, 1).expand(-1, -1, H, W)
+        spatial_shape = feature_map.shape[2:]
+        z = z.view(*z.shape, *([1] * len(spatial_shape))).expand(-1, -1, *spatial_shape)
         feature_map = torch.cat((feature_map, z), dim=1)
         return self.last_layer(self.layers(feature_map))
 
@@ -228,7 +241,8 @@ class ProbabilisticUNet(nn.Module):
     This generative segmentation heuristic uses UNet combined with a conditional variational
     autoencoder enabling to efficiently produce an unlimited number of plausible hypotheses.
 
-    Labels have shape (B, R, H, W), where R is num_raters. Each rater provides a binary mask
+    Labels have shape (B, R, H, W) in 2D or (B, R, D, H, W) in 3D, where R is num_raters (the shapes below are
+    written for 2D). Each rater provides a binary mask
     or a multiclass map of integer class IDs. The joint posterior receives all raters as input channels.
     Multiclass maps become R * C one-hot channels. Reconstruction loss averages over raters.
     Prior samples have shape (B, C, H, W).
@@ -251,6 +265,7 @@ class ProbabilisticUNet(nn.Module):
         consensus_masking: Whether to apply consensus masking in the reconstruction loss. The default is set to False.
         rl_swap: Whether to use dice loss instead of BCE/CE for reconstruction. The default is set to False.
         device: Device to place the model on. The default is set to None.
+        ndim: Number of spatial dimensions, 2 (UNet2d) or 3 (UNet3d). The default is set to 2.
     """
 
     def __init__(
@@ -267,8 +282,18 @@ class ProbabilisticUNet(nn.Module):
         consensus_masking: bool = False,
         rl_swap: bool = False,
         device: Optional[torch.device] = None,
+        ndim: int = 2,
     ) -> None:
         super().__init__()
+        if ndim not in (2, 3):
+            raise ValueError(f"ndim must be 2 or 3, got {ndim}.")
+        # Stored so that the model can be rebuilt from a checkpoint; the device is chosen at load time.
+        self.init_kwargs = {
+            "input_channels": input_channels, "output_channels": output_channels, "num_raters": num_raters,
+            "num_filters": num_filters, "latent_dim": latent_dim, "no_convs_per_block": no_convs_per_block,
+            "no_convs_fcomb": no_convs_fcomb, "norm": norm, "beta": beta, "consensus_masking": consensus_masking,
+            "rl_swap": rl_swap, "ndim": ndim,
+        }
 
         if output_channels < 1 or num_raters < 1:
             raise ValueError("output_channels and num_raters must be positive.")
@@ -283,9 +308,10 @@ class ProbabilisticUNet(nn.Module):
         self.beta = beta
         self.consensus_masking = consensus_masking
         self.rl_swap = rl_swap
+        self.ndim = ndim
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu') if device is None else device
 
-        self.unet = UNet2d(
+        self.unet = (UNet2d if ndim == 2 else UNet3d)(
             in_channels=self.input_channels,
             out_channels=None,
             depth=len(self.num_filters),
@@ -299,6 +325,7 @@ class ProbabilisticUNet(nn.Module):
             self.no_convs_per_block,
             self.latent_dim,
             norm=norm,
+            ndim=ndim,
         )
 
         use_onehot = output_channels > 1
@@ -312,6 +339,7 @@ class ProbabilisticUNet(nn.Module):
             use_onehot=use_onehot,
             num_raters=num_raters,
             norm=norm,
+            ndim=ndim,
         )
 
         self.fcomb = Fcomb(
@@ -319,6 +347,7 @@ class ProbabilisticUNet(nn.Module):
             self.latent_dim,
             self.output_channels,
             self.no_convs_fcomb,
+            ndim=ndim,
         )
 
         if rl_swap:

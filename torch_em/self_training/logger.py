@@ -161,6 +161,10 @@ class ProbabilisticUNetTrainerLogger(torch_em.trainer.logger_base.TorchEmLogger)
         self.log_image_interval = trainer.log_image_interval
 
     def add_image(self, x, y, samples, name, step):
+        # For 3D data we show the central slice.
+        if x.ndim == 5:
+            z = x.shape[2] // 2
+            x, y, samples = x[:, :, z], y[:, :, z], [sample[:, :, z] for sample in samples]
         # NOTE: we only show the first tensor per batch for all images
         self.tb.add_image(tag=f"{name}/input", img_tensor=x[0], global_step=step)
         target_grid = make_grid(list(y[0].float().split(1)), nrow=4, padding=4, normalize=True)

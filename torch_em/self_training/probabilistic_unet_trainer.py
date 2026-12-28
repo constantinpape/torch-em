@@ -2,6 +2,7 @@
 """
 
 from typing import List, Optional
+import contextlib
 import time
 import torch
 import torch.nn as nn
@@ -40,6 +41,7 @@ class ProbabilisticUNetTrainer(torch_em.trainer.DefaultTrainer):
         self.loss_and_metric = loss_and_metric
         self.clipping_value = clipping_value
         self.prior_samples = prior_samples
+        self._kwargs = kwargs
 
     def _backprop(self, loss: torch.Tensor) -> None:
         loss.backward()
@@ -56,7 +58,14 @@ class ProbabilisticUNetTrainer(torch_em.trainer.DefaultTrainer):
         self.scaler.update()
 
     def _sample(self) -> List[torch.Tensor]:
-        samples = [self.model.sample() for _ in range(self.prior_samples)]
+        # Sampling reuses the features stored by the last forward pass, which ran under autocast in mixed precision,
+        # so it has to run under the same autocast context. The samples are only used for logging.
+        if self.mixed_precision:
+            context = torch.autocast(device_type=self._device_type, dtype=getattr(torch, self.mixed_precision_dtype))
+        else:
+            context = contextlib.nullcontext()
+        with torch.no_grad(), context:
+            samples = [self.model.sample().float() for _ in range(self.prior_samples)]
         return samples
 
     def _train_epoch_impl(self, progress, forward_context, backprop) -> float:
