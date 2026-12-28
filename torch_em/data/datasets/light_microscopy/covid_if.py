@@ -33,11 +33,12 @@ def get_covid_if_data(path: Union[os.PathLike, str], download: bool = False) -> 
     url = COVID_IF_URL
     checksum = CHECKSUM
 
-    if os.path.exists(path):
+    # The zip is removed after unpacking, so a zip that is still there means that the unpacking was interrupted.
+    zip_path = os.path.join(path, "covid-if.zip")
+    if glob(os.path.join(path, "*.h5")) and not os.path.exists(zip_path):
         return path
 
     os.makedirs(path, exist_ok=True)
-    zip_path = os.path.join(path, "covid-if.zip")
     util.download_source(zip_path, url, download, checksum)
     util.unzip(zip_path, path, True)
 
